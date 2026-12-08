@@ -1,0 +1,850 @@
+-- =========================================================
+-- SIZWE COFFEE CAPSTONE ANALYSIS
+-- Analyst: Mantlhobane Maeve Segoto
+-- Purpose: Diagnose margin and cash-flow performance
+--          and support the R5 million investment decision
+-- Platform: Databricks SQL
+-- Financial years:
+--   FY2024 = 2023-07-01 to 2024-06-30
+--   FY2025 = 2024-07-01 to 2025-06-30
+-- =========================================================
+
+-- =========================================================
+-- SETUP: CREATE THE GOLD DATABASE
+-- =========================================================
+CREATE DATABASE IF NOT EXISTS sizwe_gold;
+
+
+-- =========================================================
+-- PHASE 1: DATA PROFILING
+-- Business question:
+-- What data is available, and is it complete and reliable?
+-- =========================================================
+
+-- ---------------------------------------------------------
+-- 1.1 Row counts
+-- Purpose: Confirm the volume of data received in each table.
+-- ---------------------------------------------------------
+SELECT 'sizwe_customers' AS table_name, COUNT(*) AS row_count
+FROM default.sizwe_customers
+UNION ALL
+SELECT 'sizwe_products', COUNT(*) FROM default.sizwe_products
+UNION ALL
+SELECT 'sizwe_sales_orders', COUNT(*) FROM default.sizwe_sales_orders
+UNION ALL
+SELECT 'sizwe_sales_lines', COUNT(*) FROM default.sizwe_sales_lines
+UNION ALL
+SELECT 'sizwe_ar_ledger', COUNT(*) FROM default.sizwe_ar_ledger
+UNION ALL
+SELECT 'sizwe_reps', COUNT(*) FROM default.sizwe_reps
+UNION ALL
+SELECT 'sizwe_rep_visits', COUNT(*) FROM default.sizwe_rep_visits
+UNION ALL
+SELECT 'sizwe_purchase_orders', COUNT(*) FROM default.sizwe_purchase_orders
+UNION ALL
+SELECT 'sizwe_stock_movements', COUNT(*) FROM default.sizwe_stock_movements
+UNION ALL
+SELECT 'sizwe_stock_on_hand', COUNT(*) FROM default.sizwe_stock_on_hand
+ORDER BY table_name;
+
+-- ---------------------------------------------------------
+-- 1.2 Duplicate-key checks
+-- Purpose: Identify extra rows beyond the expected unique key.
+-- Sales Line uses the combined key order_id + line_no.
+-- ---------------------------------------------------------
+SELECT
+    'Customers' AS table_name,
+    COUNT(*) AS total_rows,
+    COUNT(DISTINCT customer_id) AS distinct_keys,
+    COUNT(*) - COUNT(DISTINCT customer_id) AS duplicate_keys
+FROM default.sizwe_customers
+UNION ALL
+SELECT 'Products', COUNT(*), COUNT(DISTINCT sku),
+       COUNT(*) - COUNT(DISTINCT sku)
+FROM default.sizwe_products
+UNION ALL
+SELECT 'Sales orders', COUNT(*), COUNT(DISTINCT order_id),
+       COUNT(*) - COUNT(DISTINCT order_id)
+FROM default.sizwe_sales_orders
+UNION ALL
+SELECT 'Sales lines', COUNT(*),
+       COUNT(DISTINCT CONCAT(order_id, '|', CAST(line_no AS STRING))),
+       COUNT(*) - COUNT(DISTINCT CONCAT(order_id, '|', CAST(line_no AS STRING)))
+FROM default.sizwe_sales_lines
+UNION ALL
+SELECT 'AR Ledger', COUNT(*), COUNT(DISTINCT invoice_no),
+       COUNT(*) - COUNT(DISTINCT invoice_no)
+FROM default.sizwe_ar_ledger
+UNION ALL
+SELECT 'Reps', COUNT(*), COUNT(DISTINCT rep_id),
+       COUNT(*) - COUNT(DISTINCT rep_id)
+FROM default.sizwe_reps
+UNION ALL
+SELECT 'Rep visits', COUNT(*), COUNT(DISTINCT visit_id),
+       COUNT(*) - COUNT(DISTINCT visit_id)
+FROM default.sizwe_rep_visits;
+
+-- Optional diagnostic: Return the actual duplicated business keys.
+SELECT customer_id, COUNT(*) AS occurrences
+FROM default.sizwe_customers
+GROUP BY customer_id
+HAVING COUNT(*) > 1
+ORDER BY occurrences DESC, customer_id;
+
+SELECT order_id, line_no, COUNT(*) AS occurrences
+FROM default.sizwe_sales_lines
+GROUP BY order_id, line_no
+HAVING COUNT(*) > 1
+ORDER BY occurrences DESC, order_id, line_no;
+
+-- ---------------------------------------------------------
+-- 1.3 Missing-value checks
+-- Purpose: Identify missing values in fields required by the analysis.
+-- ---------------------------------------------------------
+SELECT
+    'Customers' AS table_name,
+    SUM(CASE WHEN customer_id IS NULL THEN 1 ELSE 0 END) AS missing_primary_key,
+    SUM(CASE WHEN channel IS NULL THEN 1 ELSE 0 END) AS missing_analysis_field,
+    SUM(CASE WHEN rep_id IS NULL THEN 1 ELSE 0 END) AS missing_relationship_key
+FROM default.sizwe_customers
+UNION ALL
+SELECT
+    'Products',
+    SUM(CASE WHEN sku IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN product_line IS NULL THEN 1 ELSE 0 END),
+    CAST(NULL AS BIGINT)
+FROM default.sizwe_products
+UNION ALL
+SELECT
+    'Sales orders',
+    SUM(CASE WHEN order_id IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN order_date IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN customer_id IS NULL OR rep_id IS NULL THEN 1 ELSE 0 END)
+FROM default.sizwe_sales_orders
+UNION ALL
+SELECT
+    'Sales lines',
+    SUM(CASE WHEN order_id IS NULL OR line_no IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN line_revenue IS NULL OR cogs IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN sku IS NULL THEN 1 ELSE 0 END)
+FROM default.sizwe_sales_lines
+UNION ALL
+SELECT
+    'AR Ledger',
+    SUM(CASE WHEN invoice_no IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN invoice_date IS NULL OR invoice_amount IS NULL OR amount_settled IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN customer_id IS NULL THEN 1 ELSE 0 END)
+FROM default.sizwe_ar_ledger
+UNION ALL
+SELECT
+    'Rep visits',
+    SUM(CASE WHEN visit_id IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN visit_date IS NULL OR outcome IS NULL THEN 1 ELSE 0 END),
+    SUM(CASE WHEN customer_id IS NULL OR rep_id IS NULL THEN 1 ELSE 0 END)
+FROM default.sizwe_rep_visits;
+
+-- AR Ledger detail: Missing settlement dates may indicate unpaid invoices.
+SELECT
+    COUNT(*) AS total_rows,
+    SUM(CASE WHEN invoice_date IS NULL THEN 1 ELSE 0 END) AS missing_invoice_date,
+    SUM(CASE WHEN due_date IS NULL THEN 1 ELSE 0 END) AS missing_due_date,
+    SUM(CASE WHEN settlement_date IS NULL THEN 1 ELSE 0 END) AS missing_settlement_date,
+    SUM(CASE WHEN invoice_amount IS NULL THEN 1 ELSE 0 END) AS missing_invoice_amount,
+    SUM(CASE WHEN amount_settled IS NULL THEN 1 ELSE 0 END) AS missing_amount_settled
+FROM default.sizwe_ar_ledger;
+
+-- ---------------------------------------------------------
+-- 1.4 Representative-visit source check
+-- Purpose: Establish how complete the visit, order and vendor fields are.
+-- Note: order_id, vendor_id and vendor_name are source fields that are
+-- not required in the final analytical visit view.
+-- ---------------------------------------------------------
+SELECT
+    COUNT(*) AS total_rows,
+    COUNT(visit_id) AS rows_with_visit_id,
+    COUNT(order_id) AS rows_with_order_id,
+    COUNT(vendor_id) AS rows_with_vendor_id,
+    COUNT(vendor_name) AS rows_with_vendor_name,
+    COUNT(CASE WHEN visit_id IS NOT NULL AND order_id IS NOT NULL THEN 1 END)
+        AS rows_with_both_visit_and_order
+FROM default.sizwe_rep_visits;
+
+
+-- =========================================================
+-- PHASE 2: DATA CLEANING AND GOLD MODEL
+-- Business question:
+-- How should the source data be standardised for reliable analysis?
+-- =========================================================
+
+-- ---------------------------------------------------------
+-- 2.1 Clean representative visits
+-- Keeps one record for each visit_id. If duplicate visit IDs exist,
+-- the latest dated record is retained.
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW default.vw_sizwe_rep_visits_clean AS
+WITH ranked_visits AS (
+    SELECT
+        visit_id,
+        REPLACE(TRIM(rep_id), ' ', '') AS rep_id,
+        customer_id,
+        CAST(visit_date AS DATE) AS visit_date,
+        outcome,
+        ROW_NUMBER() OVER (
+            PARTITION BY visit_id
+            ORDER BY CAST(visit_date AS DATE) DESC
+        ) AS row_number
+    FROM default.sizwe_rep_visits
+    WHERE visit_id IS NOT NULL
+)
+SELECT visit_id, rep_id, customer_id, visit_date, outcome
+FROM ranked_visits
+WHERE row_number = 1;
+
+-- Confirm that the cleaned visit view contains one row per visit_id.
+SELECT
+    COUNT(*) AS total_rows,
+    COUNT(DISTINCT visit_id) AS distinct_visits,
+    COUNT(*) - COUNT(DISTINCT visit_id) AS duplicate_visits
+FROM default.vw_sizwe_rep_visits_clean;
+
+-- ---------------------------------------------------------
+-- 2.2 Customer dimension
+-- ---------------------------------------------------------
+CREATE OR REPLACE TABLE sizwe_gold.dim_customer
+USING DELTA AS
+SELECT DISTINCT
+    customer_id,
+    trading_name,
+    channel,
+    segment,
+    province,
+    CAST(credit_limit AS DECIMAL(18,2)) AS credit_limit,
+    CAST(payment_terms AS INT) AS payment_terms,
+    CAST(onboarded_date AS DATE) AS onboarded_date,
+    REPLACE(TRIM(rep_id), ' ', '') AS rep_id
+FROM default.sizwe_customers
+WHERE customer_id IS NOT NULL;
+
+-- Validate uniqueness after creating the customer dimension.
+SELECT customer_id, COUNT(*) AS records
+FROM sizwe_gold.dim_customer
+GROUP BY customer_id
+HAVING COUNT(*) > 1
+ORDER BY records DESC, customer_id;
+
+-- ---------------------------------------------------------
+-- 2.3 Product dimension
+-- ---------------------------------------------------------
+CREATE OR REPLACE TABLE sizwe_gold.dim_product
+USING DELTA AS
+SELECT DISTINCT
+    sku,
+    product_name,
+    product_line,
+    pack_size,
+    CAST(list_price AS DECIMAL(18,2)) AS list_price,
+    CAST(unit_cost AS DECIMAL(18,2)) AS unit_cost,
+    is_active
+FROM default.sizwe_products
+WHERE sku IS NOT NULL;
+
+-- ---------------------------------------------------------
+-- 2.4 Date dimension
+-- Supports consistent reporting by day, month, quarter and
+-- financial year. The range covers FY2024 and FY2025.
+-- ---------------------------------------------------------
+CREATE OR REPLACE TABLE sizwe_gold.dim_date
+USING DELTA AS
+WITH date_range AS (
+    SELECT EXPLODE(
+        SEQUENCE(
+            DATE '2023-07-01',
+            DATE '2025-06-30',
+            INTERVAL 1 DAY
+        )
+    ) AS date
+)
+SELECT
+    date,
+    YEAR(date) AS year,
+    QUARTER(date) AS quarter,
+    MONTH(date) AS month_no,
+    DATE_FORMAT(date, 'MMMM') AS month_name,
+    CASE
+        WHEN date BETWEEN DATE '2023-07-01' AND DATE '2024-06-30' THEN 'FY2024'
+        WHEN date BETWEEN DATE '2024-07-01' AND DATE '2025-06-30' THEN 'FY2025'
+        ELSE 'Outside scope'
+    END AS financial_year
+FROM date_range;
+
+-- Confirm one record per calendar date.
+SELECT
+    COUNT(*) AS total_date_rows,
+    COUNT(DISTINCT date) AS distinct_dates,
+    COUNT(*) - COUNT(DISTINCT date) AS duplicate_dates
+FROM sizwe_gold.dim_date;
+
+-- ---------------------------------------------------------
+-- 2.5 Representative dimension
+-- ---------------------------------------------------------
+CREATE OR REPLACE TABLE sizwe_gold.dim_rep
+USING DELTA AS
+SELECT DISTINCT
+    REPLACE(TRIM(rep_id), ' ', '') AS rep_id,
+    rep_name,
+    territory,
+    CAST(hire_date AS DATE) AS hire_date,
+    CAST(target_monthly AS DECIMAL(18,2)) AS target_monthly
+FROM default.sizwe_reps
+WHERE rep_id IS NOT NULL;
+
+-- ---------------------------------------------------------
+-- 2.6 Sales fact view
+-- Grain: one row per sales order line.
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.fact_sales AS
+SELECT
+    l.order_id,
+    l.line_no,
+    l.sku,
+    o.customer_id,
+    REPLACE(TRIM(o.rep_id), ' ', '') AS rep_id,
+    CAST(o.order_date AS DATE) AS order_date,
+    CAST(o.delivery_date AS DATE) AS delivery_date,
+    COALESCE(o.channel, c.channel) AS channel,
+    o.status,
+    CASE
+        WHEN CAST(o.order_date AS DATE) BETWEEN DATE '2023-07-01' AND DATE '2024-06-30' THEN 'FY2024'
+        WHEN CAST(o.order_date AS DATE) BETWEEN DATE '2024-07-01' AND DATE '2025-06-30' THEN 'FY2025'
+        ELSE 'Outside scope'
+    END AS financial_year,
+    CAST(l.units AS BIGINT) AS units,
+    CAST(l.unit_price AS DECIMAL(18,2)) AS unit_price,
+    CAST(l.discount_pct AS DECIMAL(18,6)) AS discount_pct,
+    CAST(l.units * l.unit_price AS DECIMAL(18,2)) AS revenue_before_discount,
+    CAST((l.units * l.unit_price) - l.line_revenue AS DECIMAL(18,2)) AS discount_value,
+    CAST(l.line_revenue AS DECIMAL(18,2)) AS line_revenue,
+    CAST(l.cogs AS DECIMAL(18,2)) AS cogs,
+    CAST(l.line_revenue - l.cogs AS DECIMAL(18,2)) AS gross_profit
+FROM default.sizwe_sales_lines AS l
+LEFT JOIN default.sizwe_sales_orders AS o ON l.order_id = o.order_id
+LEFT JOIN default.sizwe_customers AS c ON o.customer_id = c.customer_id;
+
+-- ---------------------------------------------------------
+-- 2.7 Receivables fact view
+-- Reporting date for unpaid FY2025 invoices: 2025-06-30.
+-- Settled invoices use settlement_date; unpaid invoices use the
+-- reporting date for days outstanding and days past due.
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.fact_ar AS
+SELECT
+    a.invoice_no,
+    a.customer_id,
+    CAST(a.invoice_date AS DATE) AS invoice_date,
+    CAST(a.due_date AS DATE) AS due_date,
+    CAST(a.invoice_amount AS DECIMAL(18,2)) AS invoice_amount,
+    CAST(COALESCE(a.amount_settled, 0) AS DECIMAL(18,2)) AS amount_settled,
+    CAST(a.settlement_date AS DATE) AS settlement_date,
+    CAST(a.payment_terms AS INT) AS payment_terms,
+    CASE
+        WHEN CAST(a.invoice_date AS DATE) BETWEEN DATE '2023-07-01' AND DATE '2024-06-30' THEN 'FY2024'
+        WHEN CAST(a.invoice_date AS DATE) BETWEEN DATE '2024-07-01' AND DATE '2025-06-30' THEN 'FY2025'
+        ELSE 'Outside scope'
+    END AS financial_year,
+    CAST(a.invoice_amount - COALESCE(a.amount_settled, 0) AS DECIMAL(18,2)) AS outstanding,
+    DATEDIFF(CAST(a.settlement_date AS DATE), CAST(a.invoice_date AS DATE)) AS settled_days_to_pay,
+    DATEDIFF(
+        COALESCE(CAST(a.settlement_date AS DATE), DATE '2025-06-30'),
+        CAST(a.invoice_date AS DATE)
+    ) AS days_outstanding,
+    GREATEST(
+        DATEDIFF(
+            COALESCE(CAST(a.settlement_date AS DATE), DATE '2025-06-30'),
+            CAST(a.due_date AS DATE)
+        ), 0
+    ) AS days_past_due,
+    CASE
+        WHEN a.invoice_amount - COALESCE(a.amount_settled, 0) <= 0 THEN 'Settled'
+        WHEN COALESCE(CAST(a.settlement_date AS DATE), DATE '2025-06-30') > CAST(a.due_date AS DATE) THEN 'Outstanding overdue'
+        ELSE 'Outstanding current'
+    END AS settlement_status
+FROM default.sizwe_ar_ledger AS a;
+
+
+-- =========================================================
+-- PHASE 3: RELATIONSHIP VALIDATION
+-- Business question:
+-- Do the actual data relationships support the ERD without
+-- losing or duplicating transactions?
+-- =========================================================
+
+-- ---------------------------------------------------------
+-- 3.1 Sales Lines to Orders, Products and Customers
+-- Expected result: zero unmatched rows for every test.
+-- ---------------------------------------------------------
+SELECT
+    COUNT(*) AS total_sales_lines,
+    SUM(CASE WHEN o.order_id IS NULL THEN 1 ELSE 0 END) AS unmatched_sales_orders,
+    SUM(CASE WHEN p.sku IS NULL THEN 1 ELSE 0 END) AS unmatched_products,
+    SUM(CASE WHEN c.customer_id IS NULL THEN 1 ELSE 0 END) AS unmatched_customers
+FROM default.sizwe_sales_lines AS l
+LEFT JOIN default.sizwe_sales_orders AS o ON l.order_id = o.order_id
+LEFT JOIN default.sizwe_products AS p ON l.sku = p.sku
+LEFT JOIN default.sizwe_customers AS c ON o.customer_id = c.customer_id;
+
+-- ---------------------------------------------------------
+-- 3.2 Other ERD relationships
+-- Expected result: zero unmatched rows for every relationship.
+-- ---------------------------------------------------------
+SELECT
+    'Sales Orders to Reps' AS relationship,
+    COUNT(*) AS total_rows,
+    SUM(CASE WHEN r.rep_id IS NULL THEN 1 ELSE 0 END) AS unmatched_rows
+FROM default.sizwe_sales_orders AS o
+LEFT JOIN default.sizwe_reps AS r
+    ON REPLACE(TRIM(o.rep_id), ' ', '') = REPLACE(TRIM(r.rep_id), ' ', '')
+UNION ALL
+SELECT 'Customers to Reps', COUNT(*),
+       SUM(CASE WHEN r.rep_id IS NULL THEN 1 ELSE 0 END)
+FROM default.sizwe_customers AS c
+LEFT JOIN default.sizwe_reps AS r
+    ON REPLACE(TRIM(c.rep_id), ' ', '') = REPLACE(TRIM(r.rep_id), ' ', '')
+UNION ALL
+SELECT 'AR Ledger to Customers', COUNT(*),
+       SUM(CASE WHEN c.customer_id IS NULL THEN 1 ELSE 0 END)
+FROM default.sizwe_ar_ledger AS a
+LEFT JOIN default.sizwe_customers AS c ON a.customer_id = c.customer_id
+UNION ALL
+SELECT 'Rep Visits to Customers', COUNT(*),
+       SUM(CASE WHEN c.customer_id IS NULL THEN 1 ELSE 0 END)
+FROM default.vw_sizwe_rep_visits_clean AS v
+LEFT JOIN default.sizwe_customers AS c ON v.customer_id = c.customer_id
+UNION ALL
+SELECT 'Rep Visits to Reps', COUNT(*),
+       SUM(CASE WHEN r.rep_id IS NULL THEN 1 ELSE 0 END)
+FROM default.vw_sizwe_rep_visits_clean AS v
+LEFT JOIN default.sizwe_reps AS r
+    ON v.rep_id = REPLACE(TRIM(r.rep_id), ' ', '');
+
+
+-- ---------------------------------------------------------
+-- 3.3 Date relationship validation
+-- Expected result: zero unmatched dates for all three facts.
+-- ---------------------------------------------------------
+SELECT
+    'Sales order date to Date' AS relationship,
+    COUNT(*) AS total_rows,
+    SUM(CASE WHEN d.date IS NULL THEN 1 ELSE 0 END) AS unmatched_rows
+FROM sizwe_gold.fact_sales AS s
+LEFT JOIN sizwe_gold.dim_date AS d ON s.order_date = d.date
+WHERE s.financial_year IN ('FY2024', 'FY2025')
+UNION ALL
+SELECT
+    'AR invoice date to Date',
+    COUNT(*),
+    SUM(CASE WHEN d.date IS NULL THEN 1 ELSE 0 END)
+FROM sizwe_gold.fact_ar AS a
+LEFT JOIN sizwe_gold.dim_date AS d ON a.invoice_date = d.date
+WHERE a.financial_year IN ('FY2024', 'FY2025')
+UNION ALL
+SELECT
+    'Rep visit date to Date',
+    COUNT(*),
+    SUM(CASE WHEN d.date IS NULL THEN 1 ELSE 0 END)
+FROM default.vw_sizwe_rep_visits_clean AS v
+LEFT JOIN sizwe_gold.dim_date AS d ON v.visit_date = d.date
+WHERE v.visit_date BETWEEN DATE '2023-07-01' AND DATE '2025-06-30';
+
+
+-- =========================================================
+-- PHASE 4: REVENUE CONTROL
+-- Business question:
+-- Does FY2025 sales revenue reconcile to the assignment total?
+-- Expected FY2025 revenue: R480,000,023.35
+-- =========================================================
+SELECT
+    ROUND(SUM(l.line_revenue), 2) AS fy2025_revenue,
+    CAST(480000023.35 AS DECIMAL(18,2)) AS expected_revenue,
+    ROUND(SUM(l.line_revenue) - 480000023.35, 2) AS control_difference,
+    CASE
+        WHEN ROUND(SUM(l.line_revenue), 2) = 480000023.35 THEN 'PASS'
+        ELSE 'FAIL'
+    END AS control_status
+FROM default.sizwe_sales_lines AS l
+INNER JOIN default.sizwe_sales_orders AS o ON l.order_id = o.order_id
+WHERE CAST(o.order_date AS DATE) BETWEEN DATE '2024-07-01' AND DATE '2025-06-30';
+
+
+-- =========================================================
+-- PHASE 5: MARGIN DIAGNOSIS
+-- Business question:
+-- Why did gross margin decline from FY2024 to FY2025?
+-- =========================================================
+
+-- ---------------------------------------------------------
+-- 5.1 Headline performance by financial year
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_headline_performance AS
+SELECT
+    financial_year,
+    SUM(line_revenue) AS revenue,
+    SUM(cogs) AS cogs,
+    SUM(gross_profit) AS gross_profit,
+    SUM(units) AS units,
+    SUM(gross_profit) / NULLIF(SUM(line_revenue), 0) AS gross_margin_pct
+FROM sizwe_gold.fact_sales
+WHERE financial_year IN ('FY2024', 'FY2025')
+GROUP BY financial_year;
+
+SELECT * FROM sizwe_gold.vw_headline_performance
+ORDER BY financial_year;
+
+-- ---------------------------------------------------------
+-- 5.2 Channel performance
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_channel_performance AS
+SELECT
+    financial_year,
+    channel,
+    SUM(line_revenue) AS revenue,
+    SUM(cogs) AS cogs,
+    SUM(gross_profit) AS gross_profit,
+    SUM(gross_profit) / NULLIF(SUM(line_revenue), 0) AS gross_margin_pct,
+    SUM(discount_value) AS discount_value,
+    SUM(discount_value) / NULLIF(SUM(revenue_before_discount), 0) AS weighted_discount_pct,
+    SUM(units) AS units,
+    COUNT(DISTINCT order_id) AS orders,
+    COUNT(DISTINCT customer_id) AS customers
+FROM sizwe_gold.fact_sales
+WHERE financial_year IN ('FY2024', 'FY2025')
+GROUP BY financial_year, channel;
+
+SELECT * FROM sizwe_gold.vw_channel_performance
+ORDER BY financial_year, channel;
+
+-- ---------------------------------------------------------
+-- 5.3 Product-mix performance
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_product_mix AS
+SELECT
+    s.financial_year,
+    p.product_line,
+    SUM(s.line_revenue) AS revenue,
+    SUM(s.cogs) AS cogs,
+    SUM(s.gross_profit) AS gross_profit,
+    SUM(s.gross_profit) / NULLIF(SUM(s.line_revenue), 0) AS gross_margin_pct,
+    SUM(s.discount_value) / NULLIF(SUM(s.revenue_before_discount), 0) AS weighted_discount_pct,
+    SUM(s.units) AS units,
+    COUNT(DISTINCT s.order_id) AS orders,
+    COUNT(DISTINCT s.customer_id) AS customers
+FROM sizwe_gold.fact_sales AS s
+LEFT JOIN sizwe_gold.dim_product AS p ON s.sku = p.sku
+WHERE s.financial_year IN ('FY2024', 'FY2025')
+GROUP BY s.financial_year, p.product_line;
+
+SELECT * FROM sizwe_gold.vw_product_mix
+ORDER BY financial_year, gross_margin_pct;
+
+-- Key diagnostic: FY2025 product-line contribution to revenue and margin.
+SELECT
+    product_line,
+    revenue,
+    gross_profit,
+    gross_margin_pct,
+    revenue / SUM(revenue) OVER () AS revenue_share
+FROM sizwe_gold.vw_product_mix
+WHERE financial_year = 'FY2025'
+ORDER BY revenue DESC;
+
+
+-- =========================================================
+-- PHASE 6: RECEIVABLES AND CASH ANALYSIS
+-- Business question:
+-- Why did cash become tight while reported revenue increased?
+-- =========================================================
+
+-- ---------------------------------------------------------
+-- 6.1 Receivables by financial year and channel
+-- Settled payment time uses settled invoices only.
+-- Weighted days outstanding includes unpaid invoices using
+-- 2025-06-30 as the reporting date.
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_receivables_by_channel AS
+SELECT
+    a.financial_year,
+    c.channel,
+    SUM(a.invoice_amount) AS invoiced,
+    SUM(a.amount_settled) AS amount_settled,
+    SUM(a.outstanding) AS outstanding,
+    AVG(a.settled_days_to_pay) AS average_settled_days_to_pay,
+    SUM(a.invoice_amount * a.days_outstanding) / NULLIF(SUM(a.invoice_amount), 0)
+        AS weighted_days_outstanding,
+    SUM(CASE WHEN a.days_past_due > 0 THEN 1 ELSE 0 END) / COUNT(*)
+        AS late_invoice_pct,
+    COUNT(DISTINCT a.invoice_no) AS invoices,
+    COUNT(DISTINCT a.customer_id) AS customers
+FROM sizwe_gold.fact_ar AS a
+LEFT JOIN sizwe_gold.dim_customer AS c ON a.customer_id = c.customer_id
+WHERE a.financial_year IN ('FY2024', 'FY2025')
+GROUP BY a.financial_year, c.channel;
+
+SELECT * FROM sizwe_gold.vw_receivables_by_channel
+ORDER BY financial_year, channel;
+
+-- ---------------------------------------------------------
+-- 6.2 FY2025 detailed receivables for collection prioritisation
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_receivable_details_fy2025 AS
+SELECT
+    a.invoice_no,
+    a.customer_id,
+    c.trading_name,
+    c.channel,
+    c.segment,
+    c.province,
+    c.credit_limit,
+    a.invoice_date,
+    a.due_date,
+    a.invoice_amount,
+    a.amount_settled,
+    a.outstanding,
+    a.settlement_date,
+    a.settled_days_to_pay,
+    a.days_outstanding,
+    a.days_past_due,
+    a.settlement_status
+FROM sizwe_gold.fact_ar AS a
+LEFT JOIN sizwe_gold.dim_customer AS c ON a.customer_id = c.customer_id
+WHERE a.financial_year = 'FY2025';
+
+SELECT * FROM sizwe_gold.vw_receivable_details_fy2025
+ORDER BY outstanding DESC, days_past_due DESC;
+
+-- Credit-control exception: customer outstanding balance above credit limit.
+SELECT
+    a.customer_id,
+    c.trading_name,
+    c.channel,
+    c.credit_limit,
+    SUM(a.outstanding) AS outstanding,
+    SUM(a.outstanding) - c.credit_limit AS amount_above_credit_limit
+FROM sizwe_gold.fact_ar AS a
+LEFT JOIN sizwe_gold.dim_customer AS c ON a.customer_id = c.customer_id
+WHERE a.financial_year = 'FY2025'
+GROUP BY a.customer_id, c.trading_name, c.channel, c.credit_limit
+HAVING SUM(a.outstanding) > c.credit_limit
+ORDER BY amount_above_credit_limit DESC;
+
+
+-- =========================================================
+-- PHASE 7: CUSTOMER AND CHANNEL ECONOMICS
+-- Business question:
+-- Which business segment creates the strongest economic value
+-- after financing and representative-service costs?
+-- Assumptions:
+--   Annual financing rate = 12%
+--   Representative visit cost = R750 per visit
+-- Limitation: Trade-promotion and vendor sheets were empty, so
+-- listing fees and trade-promotion costs are not included.
+-- =========================================================
+
+-- ---------------------------------------------------------
+-- 7.1 Customer economics for FY2025
+-- Finance-cost method follows the Python notebook:
+-- invoice amount x average settled days / 365 x 12%.
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_customer_economics AS
+WITH customer_sales AS (
+    SELECT
+        customer_id,
+        channel,
+        SUM(line_revenue) AS revenue,
+        SUM(cogs) AS cogs,
+        SUM(gross_profit) AS gross_profit,
+        COUNT(DISTINCT order_id) AS orders
+    FROM sizwe_gold.fact_sales
+    WHERE financial_year = 'FY2025'
+    GROUP BY customer_id, channel
+),
+customer_ar AS (
+    SELECT
+        customer_id,
+        SUM(invoice_amount) AS invoice_amount,
+        SUM(outstanding) AS outstanding,
+        AVG(settled_days_to_pay) AS average_days_to_pay,
+        SUM(invoice_amount * days_outstanding) / NULLIF(SUM(invoice_amount), 0)
+            AS weighted_days_outstanding
+    FROM sizwe_gold.fact_ar
+    WHERE financial_year = 'FY2025'
+    GROUP BY customer_id
+),
+customer_visits AS (
+    SELECT
+        customer_id,
+        COUNT(*) AS visits
+    FROM default.vw_sizwe_rep_visits_clean
+    WHERE visit_date BETWEEN DATE '2024-07-01' AND DATE '2025-06-30'
+    GROUP BY customer_id
+),
+combined AS (
+    SELECT
+        s.customer_id,
+        c.trading_name,
+        s.channel,
+        c.segment,
+        c.province,
+        s.revenue,
+        s.cogs,
+        s.gross_profit,
+        s.gross_profit / NULLIF(s.revenue, 0) AS gross_margin_pct,
+        s.orders,
+        COALESCE(a.invoice_amount, 0) AS invoice_amount,
+        COALESCE(a.outstanding, 0) AS outstanding,
+        a.average_days_to_pay,
+        a.weighted_days_outstanding,
+        COALESCE(v.visits, 0) AS visits,
+        COALESCE(a.invoice_amount, 0) * COALESCE(a.average_days_to_pay, 0) / 365 * 0.12
+            AS finance_cost,
+        COALESCE(v.visits, 0) * 750 AS visit_cost
+    FROM customer_sales AS s
+    LEFT JOIN sizwe_gold.dim_customer AS c ON s.customer_id = c.customer_id
+    LEFT JOIN customer_ar AS a ON s.customer_id = a.customer_id
+    LEFT JOIN customer_visits AS v ON s.customer_id = v.customer_id
+)
+SELECT
+    *,
+    gross_profit - finance_cost - visit_cost AS economic_contribution,
+    (gross_profit - finance_cost - visit_cost) / NULLIF(revenue, 0)
+        AS economic_margin_pct
+FROM combined;
+
+SELECT * FROM sizwe_gold.vw_customer_economics
+ORDER BY economic_contribution DESC;
+
+-- ---------------------------------------------------------
+-- 7.2 Channel economics for FY2025
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_channel_economics AS
+SELECT
+    channel,
+    SUM(revenue) AS revenue,
+    SUM(gross_profit) AS gross_profit,
+    SUM(finance_cost) AS finance_cost,
+    SUM(visit_cost) AS visit_cost,
+    SUM(economic_contribution) AS economic_contribution,
+    SUM(economic_contribution) / NULLIF(SUM(revenue), 0) AS economic_margin_pct
+FROM sizwe_gold.vw_customer_economics
+GROUP BY channel;
+
+SELECT * FROM sizwe_gold.vw_channel_economics
+ORDER BY economic_margin_pct DESC;
+
+
+-- =========================================================
+-- PHASE 8: R5 MILLION VENTURE CASE
+-- Business question:
+-- What return could result from investing R5 million in
+-- Subscription growth?
+-- These are scenario assumptions, not historical results.
+-- =========================================================
+
+-- ---------------------------------------------------------
+-- 8.1 Base venture case
+-- Historical anchor: Subscription economic margin was about 32.8%.
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_venture_case AS
+WITH assumptions AS (
+    SELECT 'Base Case' AS scenario, 'Year 1' AS period, 1 AS year_number,
+           CAST(20000000 AS DECIMAL(18,2)) AS incremental_revenue,
+           CAST(0.328 AS DECIMAL(10,4)) AS economic_margin_pct,
+           CAST(1800000 AS DECIMAL(18,2)) AS fixed_operating_cost
+    UNION ALL
+    SELECT 'Base Case', 'Year 2', 2, 35000000, 0.328, 2300000
+    UNION ALL
+    SELECT 'Base Case', 'Year 3', 3, 50000000, 0.328, 2800000
+)
+SELECT
+    scenario,
+    period,
+    year_number,
+    incremental_revenue,
+    economic_margin_pct,
+    incremental_revenue * economic_margin_pct AS economic_contribution,
+    fixed_operating_cost,
+    (incremental_revenue * economic_margin_pct) - fixed_operating_cost AS net_benefit
+FROM assumptions;
+
+SELECT
+    *,
+    SUM(net_benefit) OVER (
+        PARTITION BY scenario
+        ORDER BY year_number
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_net_benefit
+FROM sizwe_gold.vw_venture_case
+ORDER BY year_number;
+
+-- ---------------------------------------------------------
+-- 8.2 Scenario analysis
+-- Fixed operating cost is held at R6.9 million in all scenarios.
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_venture_scenarios AS
+WITH scenarios AS (
+    SELECT 'Downside' AS scenario, 0.75 AS revenue_factor, 0.280 AS economic_margin_pct
+    UNION ALL SELECT 'Base Case', 1.00, 0.328
+    UNION ALL SELECT 'Upside', 1.20, 0.350
+),
+base AS (
+    SELECT
+        SUM(incremental_revenue) AS base_revenue,
+        SUM(fixed_operating_cost) AS base_fixed_cost
+    FROM sizwe_gold.vw_venture_case
+)
+SELECT
+    s.scenario,
+    s.revenue_factor,
+    s.economic_margin_pct,
+    b.base_revenue * s.revenue_factor AS three_year_incremental_revenue,
+    b.base_revenue * s.revenue_factor * s.economic_margin_pct
+        AS three_year_economic_contribution,
+    (b.base_revenue * s.revenue_factor * s.economic_margin_pct) - b.base_fixed_cost
+        AS three_year_net_benefit,
+    ((b.base_revenue * s.revenue_factor * s.economic_margin_pct) - b.base_fixed_cost)
+        / 5000000 AS return_multiple
+FROM scenarios AS s
+CROSS JOIN base AS b;
+
+SELECT * FROM sizwe_gold.vw_venture_scenarios
+ORDER BY revenue_factor;
+
+-- ---------------------------------------------------------
+-- 8.3 R5 million investment allocation
+-- ---------------------------------------------------------
+CREATE OR REPLACE VIEW sizwe_gold.vw_investment_allocation AS
+WITH allocation AS (
+    SELECT 'Customer acquisition and retention' AS investment_area,
+           CAST(2200000 AS DECIMAL(18,2)) AS investment_amount, 1 AS display_order
+    UNION ALL SELECT 'Fulfilment and technology', 1300000, 2
+    UNION ALL SELECT 'Working capital', 1000000, 3
+    UNION ALL SELECT 'Contingency reserve', 500000, 4
+)
+SELECT
+    investment_area,
+    investment_amount,
+    display_order,
+    investment_amount / SUM(investment_amount) OVER () AS investment_pct
+FROM allocation;
+
+SELECT * FROM sizwe_gold.vw_investment_allocation
+ORDER BY display_order;
+
+-- Confirm that the full R5 million has been allocated.
+SELECT
+    SUM(investment_amount) AS total_investment,
+    CASE WHEN SUM(investment_amount) = 5000000 THEN 'PASS' ELSE 'FAIL' END
+        AS allocation_control
+FROM sizwe_gold.vw_investment_allocation;
+
+-- =========================================================
+-- END OF SIZWE COFFEE CAPSTONE ANALYSIS
+-- =========================================================
