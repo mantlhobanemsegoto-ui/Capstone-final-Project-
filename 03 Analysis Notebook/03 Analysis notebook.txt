@@ -1,0 +1,1017 @@
+{
+ "cells": [
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "wGW2JIUca3yt"
+   },
+   "source": [
+    "# Sizwe Coffee Capstone Analysis\n",
+    "This notebook validates revenue, analyses margin, product mix, receivables and channel economics.\n",
+    "\n",
+    "**Update note:** Data-quality checks, unpaid-invoice ageing, modelling assumptions and the complete Excel export have been added. Run all cells from top to bottom to regenerate the outputs.\n"
+   ],
+   "id": "wGW2JIUca3yt"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "uhqbiAMSa3yx"
+   },
+   "source": [
+    "## 1. Upload the workbook\n"
+   ],
+   "id": "uhqbiAMSa3yx"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 90
+    },
+    "id": "qjAAmWK2a3yy",
+    "outputId": "c44536cb-2bb0-4ae7-d40e-867ebc934c92"
+   },
+   "outputs": [],
+   "source": [
+    "from google.colab import files\n",
+    "uploaded = files.upload()\n",
+    "\n",
+    "import io, pandas as pd, numpy as np\n",
+    "file_name = next(iter(uploaded))\n",
+    "excel_bytes = io.BytesIO(uploaded[file_name])\n",
+    "print('Loaded:', file_name)\n"
+   ],
+   "id": "qjAAmWK2a3yy"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "tkvWuOWEa3yz"
+   },
+   "source": [
+    "## 2. Read and profile all sheets\n"
+   ],
+   "id": "tkvWuOWEa3yz"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "id": "OocgqbFJa3yz",
+    "colab": {
+     "base_uri": "https://localhost:8080/"
+    },
+    "outputId": "54ef519e-53ee-4d9c-c2fd-a4cc9fa1dd3f"
+   },
+   "outputs": [],
+   "source": [
+    "xls = pd.ExcelFile(excel_bytes, engine='openpyxl')\n",
+    "print(xls.sheet_names)\n",
+    "\n",
+    "data = {sheet: pd.read_excel(excel_bytes, sheet_name=sheet, engine='openpyxl') for sheet in xls.sheet_names}\n",
+    "for sheet, df in data.items():\n",
+    "    print(f'{sheet}: {df.shape[0]:,} rows x {df.shape[1]} columns')\n",
+    "    print('Duplicate rows:', df.duplicated().sum())\n",
+    "    print('Missing values:', int(df.isna().sum().sum()))\n",
+    "\n",
+    "# Show missing values by AR Ledger column rather than only the overall total.\n",
+    "ar_missing_by_column = (data['AR Ledger'].isna().sum()\n",
+    "                        .rename('missing_values')\n",
+    "                        .to_frame())\n",
+    "ar_missing_by_column['missing_pct'] = (\n",
+    "    ar_missing_by_column['missing_values'] / len(data['AR Ledger'])\n",
+    ")\n",
+    "display(ar_missing_by_column.style.format({'missing_pct': '{:.1%}'}))\n",
+    "\n",
+    "# Confirm exclusions from the analysis scope.\n",
+    "excluded_sources = []\n",
+    "for sheet in ['Trade promotions', 'Vendor']:\n",
+    "    if sheet in data and data[sheet].shape[0] == 0:\n",
+    "        excluded_sources.append(sheet)\n",
+    "print('Excluded because the sheets contain zero rows:', ', '.join(excluded_sources))\n"
+   ],
+   "id": "OocgqbFJa3yz"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "2YmtrM-aa3y0"
+   },
+   "source": [
+    "## 3. Build the enriched sales dataset\n"
+   ],
+   "id": "2YmtrM-aa3y0"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "id": "zunWnxKma3y0",
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 342
+    },
+    "outputId": "4932dc2c-6799-42c9-cdb3-1481e5f18d6c"
+   },
+   "outputs": [],
+   "source": [
+    "customers = data['Customers'].copy()\n",
+    "products = data['Products'].copy()\n",
+    "orders = data['Sales orders'].copy()\n",
+    "lines = data['Sales line'].copy()\n",
+    "ar = data['AR Ledger'].copy()\n",
+    "visits = data['Reps visits'].copy()\n",
+    "\n",
+    "orders['order_date'] = pd.to_datetime(orders['order_date'])\n",
+    "orders['delivery_date'] = pd.to_datetime(orders['delivery_date'])\n",
+    "\n",
+    "# Merge 1: Sales Line to Sales Orders\n",
+    "sales = lines.merge(orders, on='order_id', how='left', validate='many_to_one', indicator='_merge_order')\n",
+    "order_unmatched = int((sales['_merge_order'] != 'both').sum())\n",
+    "print(f'Unmatched Sales Line rows after Sales Orders merge: {order_unmatched:,}')\n",
+    "\n",
+    "# Merge 2: Sales to Products\n",
+    "sales = sales.merge(products, on='sku', how='left', validate='many_to_one', indicator='_merge_product')\n",
+    "product_unmatched = int((sales['_merge_product'] != 'both').sum())\n",
+    "print(f'Unmatched rows after Products merge: {product_unmatched:,}')\n",
+    "\n",
+    "# Merge 3: Sales to Customers\n",
+    "sales = sales.merge(\n",
+    "    customers[['customer_id','trading_name','segment','province','credit_limit','payment_terms']],\n",
+    "    on='customer_id', how='left', validate='many_to_one', indicator='_merge_customer'\n",
+    ")\n",
+    "customer_unmatched = int((sales['_merge_customer'] != 'both').sum())\n",
+    "print(f'Unmatched rows after Customers merge: {customer_unmatched:,}')\n",
+    "\n",
+    "merge_checks = pd.DataFrame({\n",
+    "    'merge': ['Sales Line to Sales Orders', 'Sales to Products', 'Sales to Customers'],\n",
+    "    'unmatched_rows': [order_unmatched, product_unmatched, customer_unmatched]\n",
+    "})\n",
+    "display(merge_checks)\n",
+    "assert merge_checks['unmatched_rows'].sum() == 0, 'One or more merges contain unmatched rows'\n",
+    "\n",
+    "sales = sales.drop(columns=['_merge_order','_merge_product','_merge_customer'])\n",
+    "sales['financial_year'] = np.select(\n",
+    "    [sales['order_date'].between('2023-07-01','2024-06-30'),\n",
+    "     sales['order_date'].between('2024-07-01','2025-06-30')],\n",
+    "    ['FY2024','FY2025'], default='Outside scope')\n",
+    "sales['gross_profit'] = sales['line_revenue'] - sales['cogs']\n",
+    "sales['gross_margin_pct'] = sales['gross_profit'] / sales['line_revenue']\n",
+    "sales.head()\n"
+   ],
+   "id": "zunWnxKma3y0"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "RyirW5Epa3y1"
+   },
+   "source": [
+    "## 4. Revenue control\n"
+   ],
+   "id": "RyirW5Epa3y1"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "id": "_sdc4Jova3y1",
+    "colab": {
+     "base_uri": "https://localhost:8080/"
+    },
+    "outputId": "9f2e733c-015d-4059-a6ae-f1c275d770b2"
+   },
+   "outputs": [],
+   "source": [
+    "fy25_revenue = sales.loc[sales['financial_year']=='FY2025','line_revenue'].sum()\n",
+    "control_total = 480000023.35\n",
+    "print(f'FY2025 revenue: R{fy25_revenue:,.2f}')\n",
+    "print(f'Control difference: R{fy25_revenue-control_total:,.2f}')\n",
+    "assert round(fy25_revenue,2) == control_total, 'Control total does not match'\n"
+   ],
+   "id": "_sdc4Jova3y1"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "cHy1I_ooa3y2"
+   },
+   "source": [
+    "## 5. Margin and product-mix analysis\n"
+   ],
+   "id": "cHy1I_ooa3y2"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "id": "vx6fdmXDa3y2",
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 616
+    },
+    "outputId": "7a0f15b1-e2fd-48d6-aab5-2213e9fb6221"
+   },
+   "outputs": [],
+   "source": [
+    "headline = (sales[sales['financial_year'].isin(['FY2024','FY2025'])]\n",
+    " .groupby('financial_year')\n",
+    " .agg(revenue=('line_revenue','sum'), cogs=('cogs','sum'), gross_profit=('gross_profit','sum'), units=('units','sum'))\n",
+    " .reset_index())\n",
+    "headline['gross_margin_pct'] = headline['gross_profit']/headline['revenue']\n",
+    "display(headline)\n",
+    "\n",
+    "channel = (sales[sales['financial_year'].isin(['FY2024','FY2025'])]\n",
+    " .groupby(['financial_year','channel'])\n",
+    " .agg(revenue=('line_revenue','sum'), gross_profit=('gross_profit','sum'))\n",
+    " .reset_index())\n",
+    "channel['gross_margin_pct'] = channel['gross_profit']/channel['revenue']\n",
+    "display(channel)\n",
+    "\n",
+    "product_mix = (sales[sales['financial_year'].isin(['FY2024','FY2025'])]\n",
+    " .groupby(['financial_year','product_line'])\n",
+    " .agg(revenue=('line_revenue','sum'), gross_profit=('gross_profit','sum'), units=('units','sum'))\n",
+    " .reset_index())\n",
+    "product_mix['gross_margin_pct'] = product_mix['gross_profit']/product_mix['revenue']\n",
+    "display(product_mix.sort_values(['financial_year','gross_margin_pct']))\n"
+   ],
+   "id": "vx6fdmXDa3y2"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "9a__k2Gda3y2"
+   },
+   "source": [
+    "## 6. Receivables and cash analysis\n"
+   ],
+   "id": "9a__k2Gda3y2"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "id": "cNqoVYGEa3y2",
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 112
+    },
+    "outputId": "5289297e-1f8c-4c20-e812-88407b1a88f1"
+   },
+   "outputs": [],
+   "source": [
+    "for col in ['invoice_date','due_date','settlement_date']:\n",
+    "    ar[col] = pd.to_datetime(ar[col])\n",
+    "\n",
+    "# Confirm the meaning of missing settlement dates before using them.\n",
+    "# A missing settlement_date is treated as unpaid only when an invoice still has an outstanding balance.\n",
+    "ar['outstanding'] = ar['invoice_amount'] - ar['amount_settled'].fillna(0)\n",
+    "missing_settlement = ar['settlement_date'].isna()\n",
+    "unpaid_confirmed = missing_settlement & (ar['outstanding'] > 0)\n",
+    "inconsistent_missing = missing_settlement & (ar['outstanding'] <= 0)\n",
+    "print(f'Missing settlement_date values: {missing_settlement.sum():,}')\n",
+    "print(f'Confirmed unpaid invoices with missing settlement_date: {unpaid_confirmed.sum():,}')\n",
+    "print(f'Missing settlement_date but no outstanding balance: {inconsistent_missing.sum():,}')\n",
+    "assert inconsistent_missing.sum() == 0, 'Review settlement dates: some missing values do not represent unpaid invoices'\n",
+    "\n",
+    "ar['financial_year'] = np.select(\n",
+    "    [ar['invoice_date'].between('2023-07-01','2024-06-30'),\n",
+    "     ar['invoice_date'].between('2024-07-01','2025-06-30')],\n",
+    "    ['FY2024','FY2025'], default='Outside scope')\n",
+    "\n",
+    "# Settled invoices use settlement_date. Unpaid invoices use 30 June 2025,\n",
+    "# the FY2025 reporting date, to measure how long cash has been outstanding.\n",
+    "reporting_date = pd.Timestamp('2025-06-30')\n",
+    "ar['effective_payment_date'] = ar['settlement_date'].fillna(reporting_date)\n",
+    "ar['days_to_pay_settled'] = (ar['settlement_date'] - ar['invoice_date']).dt.days\n",
+    "ar['days_outstanding'] = (ar['effective_payment_date'] - ar['invoice_date']).dt.days.clip(lower=0)\n",
+    "ar['days_past_due'] = (ar['effective_payment_date'] - ar['due_date']).dt.days.clip(lower=0)\n",
+    "ar['settlement_status'] = np.where(ar['outstanding'] > 0, 'Unpaid', 'Settled')\n",
+    "\n",
+    "# Validate the AR-to-Customer merge.\n",
+    "ar_enriched = ar.merge(\n",
+    "    customers[['customer_id','channel','segment','province']],\n",
+    "    on='customer_id', how='left', validate='many_to_one', indicator='_merge_customer'\n",
+    ")\n",
+    "ar_unmatched = int((ar_enriched['_merge_customer'] != 'both').sum())\n",
+    "print(f'Unmatched AR Ledger rows after Customers merge: {ar_unmatched:,}')\n",
+    "assert ar_unmatched == 0, 'AR Ledger contains unmatched customer IDs'\n",
+    "ar_enriched = ar_enriched.drop(columns=['_merge_customer'])\n",
+    "\n",
+    "channel_ar = (ar_enriched[ar_enriched['financial_year']=='FY2025']\n",
+    " .groupby('channel')\n",
+    " .agg(invoiced=('invoice_amount','sum'),\n",
+    "      outstanding=('outstanding','sum'),\n",
+    "      average_settled_days_to_pay=('days_to_pay_settled','mean'),\n",
+    "      average_days_outstanding=('days_outstanding','mean'),\n",
+    "      weighted_days_outstanding=('days_outstanding', lambda x: np.average(x, weights=ar_enriched.loc[x.index,'invoice_amount'])),\n",
+    "      late_invoice_pct=('days_past_due',lambda x:(x>0).mean()),\n",
+    "      unpaid_invoices=('settlement_status',lambda x:(x=='Unpaid').sum()))\n",
+    " .reset_index())\n",
+    "display(channel_ar)\n"
+   ],
+   "id": "cNqoVYGEa3y2"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "Ng2SLKZUa3y3"
+   },
+   "source": [
+    "## 7. Economic contribution by channel\n"
+   ],
+   "id": "Ng2SLKZUa3y3"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "id": "wQINUhTEa3y3",
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 112
+    },
+    "outputId": "c9a306a6-a1fe-4781-df71-1e96d74685b6"
+   },
+   "outputs": [],
+   "source": [
+    "visits['visit_date'] = pd.to_datetime(visits['visit_date'])\n",
+    "visit_count = (visits[visits['visit_date'].between('2024-07-01','2025-06-30')]\n",
+    "               .groupby('customer_id').size().rename('visits').reset_index())\n",
+    "customer_sales = (sales[sales['financial_year']=='FY2025']\n",
+    " .groupby(['customer_id','channel','segment'])\n",
+    " .agg(revenue=('line_revenue','sum'), gross_profit=('gross_profit','sum'), orders=('order_id','nunique'))\n",
+    " .reset_index())\n",
+    "customer_ar = (ar_enriched[ar_enriched['financial_year']=='FY2025']\n",
+    " .groupby('customer_id')\n",
+    " .agg(invoice_amount=('invoice_amount','sum'), outstanding=('outstanding','sum'), average_days=('days_outstanding','mean'))\n",
+    " .reset_index())\n",
+    "\n",
+    "economics = (customer_sales.merge(customer_ar,on='customer_id',how='left')\n",
+    "             .merge(visit_count,on='customer_id',how='left'))\n",
+    "economics['visits'] = economics['visits'].fillna(0)\n",
+    "# Assumptions: 12% is the annual cost of financing customer credit, and R750 is the estimated cost per representative visit.\n",
+    "# These are management/model assumptions and should be tested in sensitivity analysis.\n",
+    "annual_finance_rate = 0.12\n",
+    "representative_visit_cost = 750\n",
+    "economics['finance_cost'] = economics['invoice_amount'] * economics['average_days'] / 365 * annual_finance_rate\n",
+    "economics['visit_cost'] = economics['visits'] * representative_visit_cost\n",
+    "economics['economic_contribution'] = economics['gross_profit'] - economics['finance_cost'] - economics['visit_cost']\n",
+    "\n",
+    "channel_economics = economics.groupby('channel').agg(\n",
+    "    revenue=('revenue','sum'), gross_profit=('gross_profit','sum'),\n",
+    "    finance_cost=('finance_cost','sum'), visit_cost=('visit_cost','sum'),\n",
+    "    economic_contribution=('economic_contribution','sum')).reset_index()\n",
+    "channel_economics['economic_margin_pct'] = channel_economics['economic_contribution']/channel_economics['revenue']\n",
+    "display(channel_economics)\n"
+   ],
+   "id": "wQINUhTEa3y3"
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "### Economic-cost assumptions and source limitations\n",
+    "- **12% annual finance-cost rate:** a modelling assumption representing the annual cost of funding customer credit. The model applies the rate to invoice exposure over the measured days outstanding.\n",
+    "- **R750 per representative visit:** a modelling assumption for travel time, staff time and visit-related costs.\n",
+    "- **Trade Promotions and Vendor:** excluded because both source sheets contain zero rows. The economic contribution therefore does not include listing fees, trade-promotion costs or vendor-related costs.\n",
+    "- These assumptions should be tested through sensitivity analysis and replaced with approved management rates when available.\n"
+   ]
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {
+    "id": "q20CpBWva3y3"
+   },
+   "source": [
+    "## 8. Charts and export for Power BI\n"
+   ],
+   "id": "q20CpBWva3y3"
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {
+    "id": "0etY4lfoa3y3",
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 507
+    },
+    "outputId": "928df6ee-a9ff-400e-c42f-a318c9ceeafe"
+   },
+   "outputs": [],
+   "source": [
+    "import matplotlib.pyplot as plt\n",
+    "\n",
+    "fig, axes = plt.subplots(1, 2, figsize=(14,5))\n",
+    "for fy, g in channel.groupby('financial_year'):\n",
+    "    axes[0].bar(g['channel'] + ' ' + fy, g['gross_margin_pct']*100, label=fy)\n",
+    "axes[0].set_title('Gross margin by channel')\n",
+    "axes[0].set_ylabel('Gross margin %')\n",
+    "axes[0].tick_params(axis='x', rotation=25)\n",
+    "\n",
+    "axes[1].bar(channel_ar['channel'], channel_ar['outstanding']/1_000_000)\n",
+    "axes[1].set_title('FY2025 outstanding receivables')\n",
+    "axes[1].set_ylabel('R million')\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n",
+    "\n",
+    "with pd.ExcelWriter('Sizwe_analysis_outputs.xlsx', engine='openpyxl') as writer:\n",
+    "    headline.to_excel(writer, sheet_name='Headline', index=False)\n",
+    "    channel.to_excel(writer, sheet_name='Channel', index=False)\n",
+    "    product_mix.to_excel(writer, sheet_name='Product Mix', index=False)\n",
+    "    channel_ar.to_excel(writer, sheet_name='Receivables', index=False)\n",
+    "    channel_economics.to_excel(writer, sheet_name='Economics', index=False)\n",
+    "    economics.to_excel(writer, sheet_name='Customer Economics', index=False)\n",
+    "\n",
+    "files.download('Sizwe_analysis_outputs.xlsx')\n"
+   ],
+   "id": "0etY4lfoa3y3"
+  },
+  {
+   "cell_type": "markdown",
+   "source": [
+    "### 9.Gross Margin Decline Decomposition\n"
+   ],
+   "metadata": {
+    "id": "Z7nBL4gj6Q94"
+   },
+   "id": "Z7nBL4gj6Q94"
+  },
+  {
+   "cell_type": "markdown",
+   "source": [
+    "This section decomposes the movement from FY2024 gross margin to FY2025 gross margin into product mix and volume, price and discount, and unit-cost effects.\n"
+   ],
+   "metadata": {
+    "id": "7IIHuXiDz2b7"
+   },
+   "id": "7IIHuXiDz2b7"
+  },
+  {
+   "cell_type": "code",
+   "source": [
+    "# Create a SKU-level summary for FY2024 and FY2025\n",
+    "\n",
+    "sku_summary = (\n",
+    "    sales[sales['financial_year'].isin(['FY2024', 'FY2025'])]\n",
+    "    .groupby(['financial_year', 'sku'])\n",
+    "    .agg(\n",
+    "        units=('units', 'sum'),\n",
+    "        revenue=('line_revenue', 'sum'),\n",
+    "        cogs=('cogs', 'sum')\n",
+    "    )\n",
+    "    .reset_index()\n",
+    ")\n",
+    "\n",
+    "# Calculate realised selling price and cost per unit\n",
+    "sku_summary['selling_price_per_unit'] = (\n",
+    "    sku_summary['revenue'] / sku_summary['units']\n",
+    ")\n",
+    "\n",
+    "sku_summary['cost_per_unit'] = (\n",
+    "    sku_summary['cogs'] / sku_summary['units']\n",
+    ")\n",
+    "\n",
+    "# Separate FY2024 and FY2025\n",
+    "fy24 = (\n",
+    "    sku_summary[sku_summary['financial_year'] == 'FY2024']\n",
+    "    .set_index('sku')\n",
+    "    .add_suffix('_fy24')\n",
+    ")\n",
+    "\n",
+    "fy25 = (\n",
+    "    sku_summary[sku_summary['financial_year'] == 'FY2025']\n",
+    "    .set_index('sku')\n",
+    "    .add_suffix('_fy25')\n",
+    ")\n",
+    "\n",
+    "# Combine both years by SKU\n",
+    "bridge = fy24.join(fy25, how='outer').fillna(0)\n",
+    "\n",
+    "# Starting position: FY2024\n",
+    "revenue_fy24 = bridge['revenue_fy24'].sum()\n",
+    "gross_profit_fy24 = (\n",
+    "    bridge['revenue_fy24'].sum()\n",
+    "    - bridge['cogs_fy24'].sum()\n",
+    ")\n",
+    "margin_fy24 = gross_profit_fy24 / revenue_fy24\n",
+    "\n",
+    "# Ending position: FY2025\n",
+    "revenue_fy25 = bridge['revenue_fy25'].sum()\n",
+    "gross_profit_fy25 = (\n",
+    "    bridge['revenue_fy25'].sum()\n",
+    "    - bridge['cogs_fy25'].sum()\n",
+    ")\n",
+    "margin_fy25 = gross_profit_fy25 / revenue_fy25\n",
+    "\n",
+    "# Step 1:\n",
+    "# Apply FY2025 quantities to FY2024 selling prices and unit costs.\n",
+    "# This isolates the product-mix and volume effect.\n",
+    "gross_profit_after_mix = (\n",
+    "    bridge['units_fy25']\n",
+    "    * (\n",
+    "        bridge['selling_price_per_unit_fy24']\n",
+    "        - bridge['cost_per_unit_fy24']\n",
+    "    )\n",
+    ").sum()\n",
+    "\n",
+    "margin_after_mix = gross_profit_after_mix / revenue_fy25\n",
+    "\n",
+    "# Step 2:\n",
+    "# Apply FY2025 selling prices while retaining FY2024 unit costs.\n",
+    "# This isolates the price and discount effect.\n",
+    "gross_profit_after_price = (\n",
+    "    bridge['units_fy25']\n",
+    "    * (\n",
+    "        bridge['selling_price_per_unit_fy25']\n",
+    "        - bridge['cost_per_unit_fy24']\n",
+    "    )\n",
+    ").sum()\n",
+    "\n",
+    "margin_after_price = gross_profit_after_price / revenue_fy25\n",
+    "\n",
+    "# Calculate effects in percentage points\n",
+    "mix_effect = (margin_after_mix - margin_fy24) * 100\n",
+    "price_effect = (margin_after_price - margin_after_mix) * 100\n",
+    "cost_effect = (margin_fy25 - margin_after_price) * 100\n",
+    "total_change = (margin_fy25 - margin_fy24) * 100\n",
+    "\n",
+    "# Present the bridge\n",
+    "margin_bridge = pd.DataFrame({\n",
+    "    'Component': [\n",
+    "        'FY2024 gross margin',\n",
+    "        'SKU quantity and product-mix effect',\n",
+    "        'Price and discount effect',\n",
+    "        'Unit-cost effect',\n",
+    "        'FY2025 gross margin'\n",
+    "    ],\n",
+    "    'Percentage points': [\n",
+    "        margin_fy24 * 100,\n",
+    "        mix_effect,\n",
+    "        price_effect,\n",
+    "        cost_effect,\n",
+    "        margin_fy25 * 100\n",
+    "    ]\n",
+    "})\n",
+    "\n",
+    "display(margin_bridge.round(2))\n",
+    "\n",
+    "print(f\"FY2024 gross margin: {margin_fy24:.2%}\")\n",
+    "print(f\"FY2025 gross margin: {margin_fy25:.2%}\")\n",
+    "print(f\"Total margin movement: {total_change:.2f} percentage points\")\n",
+    "print(\n",
+    "    \"Bridge check: \"\n",
+    "    f\"{(mix_effect + price_effect + cost_effect):.2f} percentage points\"\n",
+    ")\n"
+   ],
+   "metadata": {
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 276
+    },
+    "id": "xF12Zdnj318g",
+    "outputId": "7cc8eab9-0703-49f4-fba1-0fb0074ef870"
+   },
+   "id": "xF12Zdnj318g",
+   "execution_count": null,
+   "outputs": []
+  },
+  {
+   "cell_type": "code",
+   "source": [
+    "import matplotlib.pyplot as plt\n",
+    "\n",
+    "labels = [\n",
+    "    'FY2024\\nmargin',\n",
+    "    'SKU quantity and\\nproduct mix',\n",
+    "    'Price and\\ndiscount',\n",
+    "    'Unit cost',\n",
+    "    'FY2025\\nmargin'\n",
+    "]\n",
+    "\n",
+    "values = [\n",
+    "    margin_fy24 * 100,\n",
+    "    mix_effect,\n",
+    "    price_effect,\n",
+    "    cost_effect,\n",
+    "    margin_fy25 * 100\n",
+    "]\n",
+    "\n",
+    "colors = [\n",
+    "    '#2F5597',\n",
+    "    '#C55A11' if mix_effect < 0 else '#70AD47',\n",
+    "    '#C55A11' if price_effect < 0 else '#70AD47',\n",
+    "    '#C55A11' if cost_effect < 0 else '#70AD47',\n",
+    "    '#4472C4'\n",
+    "]\n",
+    "\n",
+    "fig, ax = plt.subplots(figsize=(11, 5))\n",
+    "bars = ax.bar(labels, values, color=colors)\n",
+    "\n",
+    "ax.axhline(0, color='black', linewidth=0.8)\n",
+    "ax.set_ylabel('Percentage points')\n",
+    "ax.set_title('FY2024 to FY2025 Gross-Margin Decomposition')\n",
+    "\n",
+    "for bar, value in zip(bars, values):\n",
+    "    position = value + 0.15 if value >= 0 else value - 0.25\n",
+    "    alignment = 'bottom' if value >= 0 else 'top'\n",
+    "\n",
+    "    ax.text(\n",
+    "        bar.get_x() + bar.get_width() / 2,\n",
+    "        position,\n",
+    "        f'{value:.2f}',\n",
+    "        ha='center',\n",
+    "        va=alignment\n",
+    "    )\n",
+    "\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n"
+   ],
+   "metadata": {
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 507
+    },
+    "id": "rpA_Prl74N6-",
+    "outputId": "4b5775a1-c965-43da-9589-0aa714d1907b"
+   },
+   "id": "rpA_Prl74N6-",
+   "execution_count": null,
+   "outputs": []
+  },
+  {
+   "cell_type": "markdown",
+   "source": [
+    "Gross margin declined from 34.69% in FY2024 to 33.00% in FY2025, a total decline of 1.69 percentage points.\n",
+    "The SKU quantity and product-mix effect reduced margin by 1.70 percentage points, accounting for almost the entire decline.\n",
+    "The price and discount effect reduced margin by only 0.02 percentage points, indicating that increased discounting was not a material cause.\n",
+    "The unit-cost effect improved margin by 0.03 percentage points, slightly offsetting the decline rather than causing it.\n",
+    "The component effects reconcile to the total movement: -1.70 - 0.02 + 0.03 = -1.69 percentage points.\n",
+    "The result supports the product-line analysis: FY2025 growth was concentrated in Bulk Commercial, which generated approximately R161.5 million at only 19.9% gross margin.\n",
+    "Management should therefore focus on improving the sales mix and pricing of low-margin Bulk Commercial business rather than applying a broad discount-reduction programme.\n"
+   ],
+   "metadata": {
+    "id": "RTqwNFDW4Tg4"
+   },
+   "id": "RTqwNFDW4Tg4"
+  },
+  {
+   "cell_type": "markdown",
+   "source": [
+    "## 10. R5 Million Subscription Venture Case\n"
+   ],
+   "metadata": {
+    "id": "-8LNpXpk8A2X"
+   },
+   "id": "-8LNpXpk8A2X"
+  },
+  {
+   "cell_type": "markdown",
+   "source": [
+    "The model tests a staged R5 million investment in Subscription growth. The figures below are scenario assumptions, not historical results.\n"
+   ],
+   "metadata": {
+    "id": "t9TYOJrK8XF3"
+   },
+   "id": "t9TYOJrK8XF3"
+  },
+  {
+   "cell_type": "code",
+   "source": [
+    "# R5 million Subscription venture-case assumptions\n",
+    "\n",
+    "investment = 5_000_000\n",
+    "\n",
+    "venture_case = pd.DataFrame({\n",
+    "    'Year': ['Year 1', 'Year 2', 'Year 3'],\n",
+    "    'Incremental Revenue': [20_000_000, 35_000_000, 50_000_000],\n",
+    "    'Economic Margin': [0.328, 0.328, 0.328],\n",
+    "    'Fixed Operating Cost': [1_800_000, 2_300_000, 2_800_000]\n",
+    "})\n",
+    "\n",
+    "venture_case['Economic Contribution'] = (\n",
+    "    venture_case['Incremental Revenue']\n",
+    "    * venture_case['Economic Margin']\n",
+    ")\n",
+    "\n",
+    "venture_case['Net Benefit'] = (\n",
+    "    venture_case['Economic Contribution']\n",
+    "    - venture_case['Fixed Operating Cost']\n",
+    ")\n",
+    "\n",
+    "venture_case['Cumulative Net Benefit'] = (\n",
+    "    venture_case['Net Benefit'].cumsum()\n",
+    ")\n",
+    "\n",
+    "display(venture_case.style.format({\n",
+    "    'Incremental Revenue': 'R{:,.2f}',\n",
+    "    'Economic Margin': '{:.1%}',\n",
+    "    'Fixed Operating Cost': 'R{:,.2f}',\n",
+    "    'Economic Contribution': 'R{:,.2f}',\n",
+    "    'Net Benefit': 'R{:,.2f}',\n",
+    "    'Cumulative Net Benefit': 'R{:,.2f}'\n",
+    "}))\n",
+    "\n",
+    "three_year_revenue = venture_case['Incremental Revenue'].sum()\n",
+    "three_year_benefit = venture_case['Net Benefit'].sum()\n",
+    "\n",
+    "print(f\"Investment requested: R{investment:,.2f}\")\n",
+    "print(f\"Three-year incremental revenue: R{three_year_revenue:,.2f}\")\n",
+    "print(f\"Three-year net benefit: R{three_year_benefit:,.2f}\")\n",
+    "print(f\"Year 1 cumulative benefit: R{venture_case.loc[0, 'Cumulative Net Benefit']:,.2f}\")\n",
+    "print(f\"Year 2 cumulative benefit: R{venture_case.loc[1, 'Cumulative Net Benefit']:,.2f}\")\n",
+    "print(\"Payback: During Year 2\")\n"
+   ],
+   "metadata": {
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 248
+    },
+    "id": "VsFMoOjx6rLu",
+    "outputId": "6dc93239-0041-4805-db9b-f77c67abc6d0"
+   },
+   "id": "VsFMoOjx6rLu",
+   "execution_count": null,
+   "outputs": []
+  },
+  {
+   "cell_type": "code",
+   "source": [
+    "import matplotlib.pyplot as plt\n",
+    "\n",
+    "fig, ax = plt.subplots(figsize=(10, 5))\n",
+    "\n",
+    "# Annual net-benefit columns\n",
+    "bars = ax.bar(\n",
+    "    venture_case['Year'],\n",
+    "    venture_case['Net Benefit'] / 1_000_000,\n",
+    "    color='#2F75B5',\n",
+    "    label='Annual net benefit'\n",
+    ")\n",
+    "\n",
+    "# Cumulative net-benefit line\n",
+    "ax.plot(\n",
+    "    venture_case['Year'],\n",
+    "    venture_case['Cumulative Net Benefit'] / 1_000_000,\n",
+    "    color='#203864',\n",
+    "    marker='o',\n",
+    "    linewidth=2.5,\n",
+    "    label='Cumulative net benefit'\n",
+    ")\n",
+    "\n",
+    "# R5 million investment threshold\n",
+    "ax.axhline(\n",
+    "    y=investment / 1_000_000,\n",
+    "    color='#C00000',\n",
+    "    linestyle='--',\n",
+    "    linewidth=2,\n",
+    "    label='R5M investment threshold'\n",
+    ")\n",
+    "\n",
+    "# Column labels\n",
+    "for bar, value in zip(bars, venture_case['Net Benefit']):\n",
+    "    ax.text(\n",
+    "        bar.get_x() + bar.get_width() / 2,\n",
+    "        bar.get_height() + 0.4,\n",
+    "        f'R{value / 1_000_000:.1f}M',\n",
+    "        ha='center'\n",
+    "    )\n",
+    "\n",
+    "# Line labels\n",
+    "for year, value in zip(\n",
+    "    venture_case['Year'],\n",
+    "    venture_case['Cumulative Net Benefit']\n",
+    "):\n",
+    "    ax.annotate(\n",
+    "        f'R{value / 1_000_000:.1f}M',\n",
+    "        (year, value / 1_000_000),\n",
+    "        textcoords='offset points',\n",
+    "        xytext=(0, 10),\n",
+    "        ha='center'\n",
+    "    )\n",
+    "\n",
+    "ax.set_title('Annual and Cumulative Net Benefit')\n",
+    "ax.set_ylabel('R million')\n",
+    "ax.set_xlabel('Period')\n",
+    "ax.legend()\n",
+    "ax.grid(axis='y', alpha=0.25)\n",
+    "\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n"
+   ],
+   "metadata": {
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 507
+    },
+    "id": "M22jqHjy9C8X",
+    "outputId": "4742a446-3755-425a-ba09-aaef0d21c6ff"
+   },
+   "id": "M22jqHjy9C8X",
+   "execution_count": null,
+   "outputs": []
+  },
+  {
+   "cell_type": "markdown",
+   "source": [
+    "### 11. Venture Scenario Analysis\n"
+   ],
+   "metadata": {
+    "id": "6AxGSTw69u9b"
+   },
+   "id": "6AxGSTw69u9b"
+  },
+  {
+   "cell_type": "markdown",
+   "source": [
+    "The scenario analysis tests whether the investment remains attractive when incremental revenue and economic margin differ from the base assumptions.\n"
+   ],
+   "metadata": {
+    "id": "QPnTgtjk93tj"
+   },
+   "id": "QPnTgtjk93tj"
+  },
+  {
+   "cell_type": "code",
+   "source": [
+    "# Venture-case scenario analysis\n",
+    "\n",
+    "scenario_assumptions = pd.DataFrame({\n",
+    "    'Scenario': ['Downside', 'Base Case', 'Upside'],\n",
+    "    'Revenue Factor': [0.75, 1.00, 1.20],\n",
+    "    'Economic Margin': [0.280, 0.328, 0.350]\n",
+    "})\n",
+    "\n",
+    "base_revenue = venture_case['Incremental Revenue'].sum()\n",
+    "base_fixed_cost = venture_case['Fixed Operating Cost'].sum()\n",
+    "\n",
+    "scenario_assumptions['Three-Year Incremental Revenue'] = (\n",
+    "    base_revenue * scenario_assumptions['Revenue Factor']\n",
+    ")\n",
+    "\n",
+    "scenario_assumptions['Three-Year Economic Contribution'] = (\n",
+    "    scenario_assumptions['Three-Year Incremental Revenue']\n",
+    "    * scenario_assumptions['Economic Margin']\n",
+    ")\n",
+    "\n",
+    "scenario_assumptions['Three-Year Net Benefit'] = (\n",
+    "    scenario_assumptions['Three-Year Economic Contribution']\n",
+    "    - base_fixed_cost\n",
+    ")\n",
+    "\n",
+    "scenario_assumptions['Return Multiple'] = (\n",
+    "    scenario_assumptions['Three-Year Net Benefit']\n",
+    "    / investment\n",
+    ")\n",
+    "\n",
+    "display(\n",
+    "    scenario_assumptions.style.format({\n",
+    "        'Revenue Factor': '{:.0%}',\n",
+    "        'Economic Margin': '{:.1%}',\n",
+    "        'Three-Year Incremental Revenue': 'R{:,.2f}',\n",
+    "        'Three-Year Economic Contribution': 'R{:,.2f}',\n",
+    "        'Three-Year Net Benefit': 'R{:,.2f}',\n",
+    "        'Return Multiple': '{:.2f}x'\n",
+    "    })\n",
+    ")\n"
+   ],
+   "metadata": {
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 143
+    },
+    "id": "EKz30dv4A8YV",
+    "outputId": "ab3f03f5-3eaa-448a-d3a2-4d983773c04f"
+   },
+   "id": "EKz30dv4A8YV",
+   "execution_count": null,
+   "outputs": []
+  },
+  {
+   "cell_type": "code",
+   "source": [
+    "fig, ax = plt.subplots(figsize=(9, 5))\n",
+    "\n",
+    "scenario_colors = ['#C55A11', '#2F75B5', '#70AD47']\n",
+    "\n",
+    "bars = ax.bar(\n",
+    "    scenario_assumptions['Scenario'],\n",
+    "    scenario_assumptions['Three-Year Net Benefit'] / 1_000_000,\n",
+    "    color=scenario_colors\n",
+    ")\n",
+    "\n",
+    "ax.axhline(\n",
+    "    investment / 1_000_000,\n",
+    "    color='#C00000',\n",
+    "    linestyle='--',\n",
+    "    linewidth=2,\n",
+    "    label='R5M investment'\n",
+    ")\n",
+    "\n",
+    "for bar, value in zip(\n",
+    "    bars,\n",
+    "    scenario_assumptions['Three-Year Net Benefit']\n",
+    "):\n",
+    "    ax.text(\n",
+    "        bar.get_x() + bar.get_width() / 2,\n",
+    "        bar.get_height() + 0.5,\n",
+    "        f'R{value / 1_000_000:.1f}M',\n",
+    "        ha='center'\n",
+    "    )\n",
+    "\n",
+    "ax.set_title('Three-Year Net Benefit by Scenario')\n",
+    "ax.set_ylabel('R million')\n",
+    "ax.legend()\n",
+    "ax.grid(axis='y', alpha=0.25)\n",
+    "\n",
+    "plt.tight_layout()\n",
+    "plt.show()\n"
+   ],
+   "metadata": {
+    "colab": {
+     "base_uri": "https://localhost:8080/",
+     "height": 507
+    },
+    "id": "Lc-KnkVbBGwU",
+    "outputId": "f2a5c9d9-5a82-42d8-c46c-f302e11ebd16"
+   },
+   "id": "Lc-KnkVbBGwU",
+   "execution_count": null,
+   "outputs": []
+  },
+  {
+   "cell_type": "markdown",
+   "metadata": {},
+   "source": [
+    "## 12. Export complete analysis pack to Excel\n",
+    "The export includes the core analytical tables plus the Margin Bridge, Venture Case, Scenarios and Assumptions so the Power BI and financial-model outputs remain traceable.\n"
+   ]
+  },
+  {
+   "cell_type": "code",
+   "execution_count": null,
+   "metadata": {},
+   "outputs": [],
+   "source": [
+    "assumptions = pd.DataFrame({\n",
+    "    'Assumption': [\n",
+    "        'FY2025 reporting date for unpaid invoices',\n",
+    "        'Annual finance-cost rate',\n",
+    "        'Representative visit cost',\n",
+    "        'Initial investment',\n",
+    "        'Trade Promotions source',\n",
+    "        'Vendor source'\n",
+    "    ],\n",
+    "    'Value': ['30 June 2025', '12%', 'R750 per visit', 'R5,000,000', 'Excluded', 'Excluded'],\n",
+    "    'Rationale': [\n",
+    "        'Assignment financial year-end used to calculate days outstanding for unpaid invoices',\n",
+    "        'Model assumption for the annual cost of financing customer credit',\n",
+    "        'Model assumption for travel time, staff time and visit-related cost',\n",
+    "        'Funding amount specified in the assignment',\n",
+    "        'Source sheet contains zero rows',\n",
+    "        'Source sheet contains zero rows'\n",
+    "    ]\n",
+    "})\n",
+    "\n",
+    "# Export variables created by the notebook. Run all cells before this export cell.\n",
+    "output_file = 'Sizwe_analysis_outputs.xlsx'\n",
+    "with pd.ExcelWriter(output_file, engine='openpyxl') as writer:\n",
+    "    headline.to_excel(writer, sheet_name='Headline', index=False)\n",
+    "    channel.to_excel(writer, sheet_name='Channel', index=False)\n",
+    "    product_mix.to_excel(writer, sheet_name='Product Mix', index=False)\n",
+    "    channel_ar.to_excel(writer, sheet_name='Receivables', index=False)\n",
+    "    channel_economics.to_excel(writer, sheet_name='Economics', index=False)\n",
+    "    economics.to_excel(writer, sheet_name='Customer Economics', index=False)\n",
+    "    margin_bridge.to_excel(writer, sheet_name='Margin Bridge', index=False)\n",
+    "    venture_case.to_excel(writer, sheet_name='Venture Case', index=False)\n",
+    "    scenario_assumptions.to_excel(writer, sheet_name='Scenarios', index=False)\n",
+    "    assumptions.to_excel(writer, sheet_name='Assumptions', index=False)\n",
+    "    merge_checks.to_excel(writer, sheet_name='Data Quality', index=False)\n",
+    "    ar_missing_by_column.reset_index(names='column').to_excel(writer, sheet_name='AR Missing Values', index=False)\n",
+    "\n",
+    "print(f'Exported: {output_file}')\n",
+    "files.download(output_file)\n"
+   ]
+  }
+ ],
+ "metadata": {
+  "kernelspec": {
+   "display_name": "Python 3",
+   "language": "python",
+   "name": "python3"
+  },
+  "language_info": {
+   "name": "python",
+   "version": "3.x"
+  },
+  "colab": {
+   "provenance": []
+  }
+ },
+ "nbformat": 4,
+ "nbformat_minor": 5
+}
