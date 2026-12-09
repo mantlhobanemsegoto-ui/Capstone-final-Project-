@@ -65,11 +65,11 @@ README.md
 01_ERD/
    Sizwe_Coffee_ERD.pdf
 
-02_SQL/
+02_SQL Analysis/
    02_analysis.sql
    
 
-03_Python/
+03_Analysis Notebook/
    03_analysis.ipynb
 
 04_Model/
@@ -78,21 +78,21 @@ README.md
 05_PowerBI/
    05_pack.pbix
    exports/
-01_channel_performance.csv
-02_product_mix.csv
-03_receivables_by_channel_FY24_FY25.csv
-04_customer_economics.csv
-08_venture_case.csv
-       09_investment_allocation.csv
+   01_channel_performance.csv
+   02_product_mix.csv
+   03_receivables_by_channel_FY24_FY25.csv
+   04_customer_economics.csv
+   05_Customers
+   06_receivable_details FY2025
+   07_sales_details.csv
+   08_venture_case.csv
+   09_investment_allocation.csv
 
 06_Board_Paper/
    06_board_paper.pdf
 
 07_Presentation/
     07_presentation.pdf
-
-
-The final submission folder must contain the seven required deliverables using the exact assignment naming convention.
 
 ---
 
